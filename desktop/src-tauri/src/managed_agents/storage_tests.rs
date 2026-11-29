@@ -830,3 +830,28 @@ fn install_log_filename_accepts_ordinary_runtime_ids() {
         );
     }
 }
+
+// ── deleted-key archive (XA fork) ────────────────────────────────────────────
+
+#[test]
+fn archive_agent_key_writes_nsec_before_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("deleted-keys");
+    let pubkey = "ab12cd34";
+    let path = super::archive_agent_key(&archive, pubkey, "nsec1secretvalue").unwrap();
+    assert!(path.starts_with(&archive));
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("ab12cd34-") && name.ends_with(".nsec"), "{name}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "nsec1secretvalue");
+}
+
+#[test]
+fn archive_agent_key_fails_when_dir_unusable_and_rejects_odd_pubkey() {
+    let dir = tempfile::tempdir().unwrap();
+    // A regular file where the archive directory should be.
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    assert!(super::archive_agent_key(&blocker, "ab12", "nsec1x").is_err());
+    assert!(super::archive_agent_key(dir.path(), "../evil", "nsec1x").is_err());
+    assert!(super::archive_agent_key(dir.path(), "", "nsec1x").is_err());
+}

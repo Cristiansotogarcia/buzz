@@ -1199,7 +1199,7 @@ pub async fn delete_managed_agent(
                 records.retain(|record| record.pubkey != pubkey);
                 save_managed_agents(&app, records)
             })?;
-            crate::managed_agents::delete_agent_key(&pubkey);
+            crate::managed_agents::delete_agent_key(&base_dir.join("deleted-keys"), &pubkey);
             // Tombstone after confirmed removal (inside lock; every published
             // agent tombstones). The NIP-IA kind:9035 archive request — which
             // stops the identity appearing in member pickers and autocomplete —

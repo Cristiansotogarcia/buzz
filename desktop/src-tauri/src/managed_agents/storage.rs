@@ -611,9 +611,60 @@ pub(crate) fn try_delete_agent_key(pubkey: &str) -> Result<(), String> {
     }
 }
 
+/// Write a deleted agent's nsec to `<archive_dir>/<pubkey>-<unix_ts>.nsec`
+/// (owner-only on unix) and return the path. Never overwrites an earlier
+/// archive: the timestamp keeps each deletion distinct.
+pub(crate) fn archive_agent_key(
+    archive_dir: &Path,
+    pubkey: &str,
+    nsec: &str,
+) -> Result<PathBuf, String> {
+    // The pubkey becomes part of a filename; refuse anything but hex.
+    if pubkey.is_empty() || !pubkey.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(format!("refusing to archive key for odd pubkey {pubkey:?}"));
+    }
+    fs::create_dir_all(archive_dir)
+        .map_err(|e| format!("failed to create {}: {e}", archive_dir.display()))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = archive_dir.join(format!("{pubkey}-{ts}.nsec"));
+    atomic_write_json_restricted(&path, nsec.as_bytes())?;
+    Ok(path)
+}
+
 /// Remove an agent's key from the keyring (best-effort). Called when an agent
 /// is deleted so its secret does not linger in the OS store.
-pub fn delete_agent_key(pubkey: &str) {
+///
+/// XA fork: the key is first archived to `archive_dir` so a mis-click in
+/// Desktop (for example "Remove agent" in the team editor) cannot destroy an
+/// identity for good. If the archive cannot be written the key is KEPT in the
+/// keyring and the failure is logged.
+pub fn delete_agent_key(archive_dir: &Path, pubkey: &str) {
+    if let Some(store) = agent_secret_store() {
+        match store.load(&agent_keyring_name(pubkey)) {
+            Ok(Some(nsec)) => match archive_agent_key(archive_dir, pubkey, &nsec) {
+                Ok(path) => eprintln!(
+                    "buzz-desktop: archived key of deleted agent {pubkey} to {}",
+                    path.display()
+                ),
+                Err(e) => {
+                    eprintln!(
+                        "buzz-desktop: NOT deleting agent {pubkey} key from keyring: archive failed: {e}"
+                    );
+                    return;
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "buzz-desktop: NOT deleting agent {pubkey} key from keyring: cannot read it to archive: {e}"
+                );
+                return;
+            }
+        }
+    }
     if let Err(e) = try_delete_agent_key(pubkey) {
         eprintln!("buzz-desktop: failed to delete agent {pubkey} key from keyring: {e}");
     }

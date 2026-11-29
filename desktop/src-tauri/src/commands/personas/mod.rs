@@ -3,7 +3,7 @@ use tauri::AppHandle;
 use crate::{
     app_state::AppState,
     managed_agents::{
-        current_instance_id, delete_agent_key, load_managed_agents, load_personas, load_teams,
+        current_instance_id, delete_agent_key, load_managed_agents, managed_agents_base_dir, load_personas, load_teams,
         save_managed_agents, save_personas, stop_managed_agent_process,
         sync_managed_agent_processes, try_regenerate_nest, validate_persona_activation_change,
         validate_persona_deletion, AgentDefinition, ManagedAgentRecord,
@@ -273,7 +273,12 @@ pub async fn delete_persona(id: String, app: AppHandle) -> Result<(), String> {
             for pk in &cascade {
                 state.clear_agent_session_caches(pk);
                 // Remove nsec from keyring after the record is gone.
-                delete_agent_key(pk);
+                match managed_agents_base_dir(&app) {
+                    Ok(base) => delete_agent_key(&base.join("deleted-keys"), pk),
+                    Err(e) => eprintln!(
+                        "buzz-desktop: delete_persona: keeping agent {pk} key (no archive dir): {e}"
+                    ),
+                }
                 // Tombstone + NIP-IA kind:9035 archive enqueue atomically; the
                 // archive's `persona_id` is derived from the retained 30177 head.
                 super::agents::tombstone_managed_agent_pending(&app, &state, pk);
