@@ -10,10 +10,12 @@ use base64::Engine as _;
 
 /// Seconds a woken lazy harness stays warm before it releases its worker
 /// subprocesses back to the empty-slot state (via `BUZZ_ACP_IDLE_POOL_SLEEP`).
-/// The next accepted event re-wakes it through the same lazy path. Matches the
-/// harness's own 15-minute per-turn idle window so a warm pool survives a
-/// normal back-and-forth but a truly quiet harness stops paying for workers.
-const IDLE_POOL_SLEEP_SECS: &str = "900";
+/// The next accepted event re-wakes it through the same lazy path.
+///
+/// XA fork: `"0"` (disabled). The upstream 900 s teardown runs from pool start,
+/// not from last activity, and kills in-flight and background-parked turns
+/// (lost review verdicts). The pool now stays warm until the harness exits.
+const IDLE_POOL_SLEEP_SECS: &str = "0";
 
 /// Value for `BUZZ_ACP_IDLE_POOL_SLEEP`. Idle re-sleep is only meaningful for
 /// lazy harnesses (the harness ignores it otherwise); gate to `lazy` here so
@@ -139,6 +141,12 @@ pub(crate) fn parse_agent_env_lines(raw: &str) -> Vec<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_pool_sleep_is_disabled_for_lazy_and_eager_harnesses() {
+        assert_eq!(super::idle_pool_sleep_env(true), "0");
+        assert_eq!(super::idle_pool_sleep_env(false), "0");
+    }
+
     use super::{
         baked_build_env, build_buzz_agent_provider_defaults, build_env_map,
         discovery_env_with_baked_floor, parse_agent_env_lines,
