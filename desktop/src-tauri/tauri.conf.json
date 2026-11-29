@@ -16,7 +16,7 @@
   "app": {
     "windows": [
       {
-        "title": "Buzz (XA fork)",
+        "title": "Super Buzz",
         "width": 900,
         "height": 650,
         "maximized": true,
