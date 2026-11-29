@@ -4041,6 +4041,7 @@ async fn run_harness(
                     &respawn_tx,
                     &mut respawn_tasks,
                     observer.clone(),
+                    Some(&ctx.rest_client),
                 ) == LoopAction::Exit
                 {
                     break;
@@ -4069,6 +4070,7 @@ async fn run_harness(
                     &respawn_tx,
                     &mut respawn_tasks,
                     observer.clone(),
+                    Some(&ctx.rest_client),
                 );
                 if pool.live_count() == 0 && !any_respawn_in_flight(&crash_history) {
                     tracing::error!("all agents dead — exiting");
@@ -5677,6 +5679,16 @@ fn handle_prompt_result(
     LoopAction::Continue
 }
 
+/// Channel notice for a batch discarded after repeated agent-task panics.
+fn panic_dead_letter_notice(batch: &FlushBatch) -> String {
+    let n = batch.events.len();
+    format!(
+        "⚠️ buzz-acp: {n} message{} in this channel {} dropped after repeated agent crashes. Please re-send if still needed.",
+        if n == 1 { "" } else { "s" },
+        if n == 1 { "was" } else { "were" },
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recover_panicked_agent(
     pool: &mut AgentPool,
@@ -5690,6 +5702,7 @@ fn recover_panicked_agent(
     respawn_tx: &mpsc::Sender<RespawnResult>,
     respawn_tasks: &mut tokio::task::JoinSet<()>,
     observer: Option<observer::ObserverHandle>,
+    rest_client: Option<&relay::RestClient>,
 ) {
     let task_id = join_error.id();
     let Some(meta) = pool.task_map_mut().remove(&task_id) else {
@@ -5702,9 +5715,11 @@ fn recover_panicked_agent(
     if let Some(batch) = meta.recoverable_batch {
         if let Some(ch) = meta.channel_id {
             if !removed_channels.contains(&ch) {
-                // Dead-letter on exhaustion is logged inside requeue(); a
-                // panic path has no outcome to report, so no notice here.
-                let _ = queue.requeue(batch);
+                // Dead-letter on exhaustion is logged inside requeue(); also
+                // tell the channel so the loss is not silent.
+                if let Some(dead) = queue.requeue(batch) {
+                    spawn_failure_notice(rest_client, &dead, panic_dead_letter_notice(&dead));
+                }
                 tracing::warn!("requeued batch for panicked agent {i}");
             } else {
                 tracing::debug!(
@@ -5803,6 +5818,7 @@ fn drain_ready_join_results(
     respawn_tx: &mpsc::Sender<RespawnResult>,
     respawn_tasks: &mut tokio::task::JoinSet<()>,
     observer: Option<observer::ObserverHandle>,
+    rest_client: Option<&relay::RestClient>,
 ) -> LoopAction {
     while let Some(Some(join_result)) = pool.join_set.join_next().now_or_never() {
         if let Err(join_error) = join_result {
@@ -5819,6 +5835,7 @@ fn drain_ready_join_results(
                 respawn_tx,
                 respawn_tasks,
                 observer.clone(),
+                rest_client,
             );
             if pool.live_count() == 0 && !any_respawn_in_flight(crash_history) {
                 return LoopAction::Exit;
@@ -11839,6 +11856,83 @@ mod error_outcome_emission_tests {
         assert_eq!(turn_errors_emitted_for(PromptOutcome::AgentExited).await, 1);
     }
 
+    /// A batch whose retry budget is exhausted by repeated agent panics must
+    /// come back from `requeue()` as the dead letter, and the notice built for
+    /// it must name how many messages were dropped (the channel is told, not
+    /// left silent).
+    #[test]
+    fn panic_dead_letter_notice_reports_dropped_message_count() {
+        let keys = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let events = (0..2)
+            .map(|i| BatchEvent {
+                edit: None,
+                event: EventBuilder::new(Kind::Custom(9), format!("m{i}"))
+                    .sign_with_keys(&keys)
+                    .unwrap(),
+                prompt_tag: "test".into(),
+                received_at: std::time::Instant::now(),
+            })
+            .collect::<Vec<_>>();
+        let mut batch = FlushBatch {
+            channel_id,
+            scope: scope::SessionScope::Conversation { channel_id },
+            events,
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let mut queue = EventQueue::new(DedupMode::Queue);
+        let dead = loop {
+            match queue.requeue(batch) {
+                Some(dead) => break dead,
+                None => {
+                    // Retried: take the batch back out as the panic path would.
+                    batch = FlushBatch {
+                        channel_id,
+                        scope: scope::SessionScope::Conversation { channel_id },
+                        events: vec![BatchEvent {
+                            edit: None,
+                            event: EventBuilder::new(Kind::Custom(9), "x")
+                                .sign_with_keys(&keys)
+                                .unwrap(),
+                            prompt_tag: "test".into(),
+                            received_at: std::time::Instant::now(),
+                        }],
+                        cancelled_events: vec![],
+                        cancel_reason: None,
+                    };
+                }
+            }
+        };
+        let notice = panic_dead_letter_notice(&dead);
+        assert!(notice.contains("buzz-acp"), "{notice}");
+        assert!(notice.contains(&format!("{} message", dead.events.len())), "{notice}");
+    }
+
+    #[test]
+    fn panic_dead_letter_notice_pluralises() {
+        let keys = Keys::generate();
+        let channel_id = Uuid::new_v4();
+        let mk = |n: usize| FlushBatch {
+            channel_id,
+            scope: scope::SessionScope::Conversation { channel_id },
+            events: (0..n)
+                .map(|_| BatchEvent {
+                    edit: None,
+                    event: EventBuilder::new(Kind::Custom(9), "x")
+                        .sign_with_keys(&keys)
+                        .unwrap(),
+                    prompt_tag: "test".into(),
+                    received_at: std::time::Instant::now(),
+                })
+                .collect(),
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        assert!(panic_dead_letter_notice(&mk(1)).contains("1 message in this channel was dropped"));
+        assert!(panic_dead_letter_notice(&mk(3)).contains("3 messages in this channel were dropped"));
+    }
+
     #[tokio::test]
     async fn panic_event_retains_task_turn_id() {
         let mut pool = AgentPool::from_slots(vec![]);
@@ -11892,6 +11986,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
         );
 
         let panic = observer
@@ -11984,6 +12079,7 @@ mod error_outcome_emission_tests {
             &mut crash_history,
             &respawn_tx,
             &mut respawn_tasks,
+            None,
             None,
         );
 
