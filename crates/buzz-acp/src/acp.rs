@@ -207,7 +207,7 @@ fn is_sensitive_error_data_key(key: &str) -> bool {
         || canonical.ends_with("token")
         || canonical.ends_with("tokenvalue")
         || canonical.ends_with("tokenhash")
- }
+}
 
 fn build_initialize_params() -> serde_json::Value {
     serde_json::json!({

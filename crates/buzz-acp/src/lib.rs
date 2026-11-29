@@ -11906,7 +11906,10 @@ mod error_outcome_emission_tests {
         };
         let notice = panic_dead_letter_notice(&dead);
         assert!(notice.contains("buzz-acp"), "{notice}");
-        assert!(notice.contains(&format!("{} message", dead.events.len())), "{notice}");
+        assert!(
+            notice.contains(&format!("{} message", dead.events.len())),
+            "{notice}"
+        );
     }
 
     #[test]
@@ -11930,7 +11933,9 @@ mod error_outcome_emission_tests {
             cancel_reason: None,
         };
         assert!(panic_dead_letter_notice(&mk(1)).contains("1 message in this channel was dropped"));
-        assert!(panic_dead_letter_notice(&mk(3)).contains("3 messages in this channel were dropped"));
+        assert!(
+            panic_dead_letter_notice(&mk(3)).contains("3 messages in this channel were dropped")
+        );
     }
 
     #[tokio::test]

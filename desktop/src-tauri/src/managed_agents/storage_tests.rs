@@ -841,7 +841,10 @@ fn archive_agent_key_writes_nsec_before_deletion() {
     let path = super::archive_agent_key(&archive, pubkey, "nsec1secretvalue").unwrap();
     assert!(path.starts_with(&archive));
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    assert!(name.starts_with("ab12cd34-") && name.ends_with(".nsec"), "{name}");
+    assert!(
+        name.starts_with("ab12cd34-") && name.ends_with(".nsec"),
+        "{name}"
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "nsec1secretvalue");
 }
 
