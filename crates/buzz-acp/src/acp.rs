@@ -26,6 +26,12 @@ mod frame_writer;
 /// Lines exceeding this limit are rejected to prevent OOM from rogue agents.
 const MAX_LINE_SIZE: usize = 10_000_000; // 10 MB
 
+/// Maximum serialized, recursively redacted JSON detail appended to an agent
+/// error message.
+const MAX_AGENT_ERROR_DATA_BYTES: usize = 4 * 1024;
+
+const REDACTED_AGENT_ERROR_DATA: &str = "[REDACTED]";
+
 /// Package and binary name used by Buzz's Pi ACP fork.
 pub(crate) const BUZZ_PI_ACP_NAME: &str = "buzz-pi-acp";
 
@@ -118,17 +124,90 @@ pub enum AcpError {
 }
 
 /// Build an [`AcpError::AgentError`] from a JSON-RPC error object,
-/// preserving the numeric code. When the `message` field is missing or
-/// non-string, fall back to the full JSON object so provider-specific
-/// detail (e.g. a `data` field) is not lost.
+/// preserving the numeric code. Provider-specific `error.data` (for example
+/// the adapter's `unrecognized_model` detail behind a generic `-32603
+/// Internal error`) is redacted, bounded and appended to the message so it
+/// reaches logs and failure notices. When the `message` field is missing or
+/// non-string, fall back to the full JSON object.
 fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
     let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
     let message = match error.get("message").and_then(|m| m.as_str()) {
-        Some(m) => m.to_string(),
-        None => error.to_string(),
+        Some(m) => match error.get("data").filter(|data| !data.is_null()) {
+            Some(data) => format!("{m} (data: {})", bounded_error_data(data)),
+            None => m.to_string(),
+        },
+        None => bounded_error_data(error),
     };
     AcpError::AgentError { code, message }
 }
+
+fn bounded_error_data(data: &serde_json::Value) -> String {
+    let mut redacted = data.clone();
+    redact_error_data(&mut redacted);
+    let serialized = redacted.to_string();
+    if serialized.len() <= MAX_AGENT_ERROR_DATA_BYTES {
+        return serialized;
+    }
+
+    const TRUNCATION_MARKER: &str = "…";
+    let mut end = MAX_AGENT_ERROR_DATA_BYTES - TRUNCATION_MARKER.len();
+    while !serialized.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    format!("{}{}", &serialized[..end], TRUNCATION_MARKER)
+}
+
+fn redact_error_data(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(entries) => {
+            let has_sensitive_name = entries.iter().any(|(key, value)| {
+                matches!(canonical_error_data_key(key).as_str(), "key" | "name")
+                    && value.as_str().is_some_and(is_sensitive_error_data_key)
+            });
+            for (key, value) in entries {
+                if is_sensitive_error_data_key(key)
+                    || (has_sensitive_name && canonical_error_data_key(key) == "value")
+                {
+                    *value = serde_json::Value::String(REDACTED_AGENT_ERROR_DATA.to_string());
+                } else {
+                    redact_error_data(value);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_error_data(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonical_error_data_key(key: &str) -> String {
+    key.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_sensitive_error_data_key(key: &str) -> bool {
+    let canonical = canonical_error_data_key(key);
+
+    matches!(canonical.as_str(), "auth" | "bearer" | "pwd" | "token")
+        || canonical.contains("authorization")
+        || canonical.ends_with("authtag")
+        || canonical.contains("apikey")
+        || canonical.contains("password")
+        || canonical.contains("passwd")
+        || canonical.contains("privatekey")
+        || canonical.contains("secret")
+        || canonical.contains("credential")
+        || canonical.contains("cookie")
+        || canonical.ends_with("token")
+        || canonical.ends_with("tokenvalue")
+        || canonical.ends_with("tokenhash")
+ }
 
 fn build_initialize_params() -> serde_json::Value {
     serde_json::json!({
@@ -5032,6 +5111,42 @@ sleep 1"#,
             }
             other => panic!("expected AgentError, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn agent_error_from_json_appends_data_to_generic_internal_error() {
+        let error = serde_json::json!({
+            "code": -32603,
+            "message": "Internal error",
+            "data": {"details": "unrecognized_model: claude-sonnet-5-5", "api_key": "sk-secret"}
+        });
+        let rendered = super::agent_error_from_json(&error).to_string();
+        assert!(rendered.contains("Internal error"), "{rendered}");
+        assert!(rendered.contains("unrecognized_model"), "{rendered}");
+        assert!(!rendered.contains("sk-secret"), "{rendered}");
+        assert!(rendered.contains(REDACTED_AGENT_ERROR_DATA), "{rendered}");
+    }
+
+    #[test]
+    fn agent_error_from_json_bounds_data_on_char_boundary() {
+        let error = serde_json::json!({
+            "code": -32603, "message": "Internal error",
+            "data": "é".repeat(10_000)
+        });
+        let AcpError::AgentError { message, .. } = super::agent_error_from_json(&error) else {
+            panic!("expected AgentError");
+        };
+        assert!(message.len() < MAX_AGENT_ERROR_DATA_BYTES + 64);
+        assert!(message.contains('…'));
+    }
+
+    #[test]
+    fn agent_error_from_json_null_data_leaves_message_unchanged() {
+        let error = serde_json::json!({"code": -32603, "message": "Internal error", "data": null});
+        let AcpError::AgentError { message, .. } = super::agent_error_from_json(&error) else {
+            panic!("expected AgentError");
+        };
+        assert_eq!(message, "Internal error");
     }
 
     #[test]
