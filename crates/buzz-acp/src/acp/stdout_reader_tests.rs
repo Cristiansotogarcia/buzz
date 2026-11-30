@@ -146,6 +146,35 @@ async fn agent_request_between_turns_is_answered() {
     client.shutdown().await;
 }
 
+/// A request sent together with the prompt response is queued (the turn is
+/// still active), but must be answered when the turn ends, not when the next
+/// prompt arrives. The agent gives up after 3 s; the next prompt comes after 5.
+#[tokio::test]
+async fn request_right_after_the_response_is_answered_at_turn_end() {
+    let script = format!(
+        "read -r _a\nprintf '%s\\n%s\\n' '{a}' '{req}'\nread -r -t 3 reply || exit 4\ncase \"$reply\" in *-32601*) ;; *) exit 3;; esac\nread -r _b\nprintf '%s\\n' '{b}'\nsleep 5",
+        a = end_turn(0),
+        req = r#"{"jsonrpc":"2.0","id":"agent-2","method":"x/unknown","params":{}}"#,
+        b = end_turn(1),
+    );
+    let mut client = spawn_bash(&script).await;
+    let first = client
+        .session_prompt_with_idle_timeout("sess-a", "first", IDLE, MAX)
+        .await;
+    assert!(matches!(first, Ok(StopReason::EndTurn)), "{first:?}");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let second = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.session_prompt_with_idle_timeout("sess-a", "second", IDLE, MAX),
+    )
+    .await;
+    assert!(
+        matches!(second, Ok(Ok(StopReason::EndTurn))),
+        "request queued at turn end was not answered before the next prompt: {second:?}"
+    );
+    client.shutdown().await;
+}
+
 /// Gate: a leftover line written before turn B starts is not taken for
 /// turn B's response, even when it carries B's request id.
 #[tokio::test]
