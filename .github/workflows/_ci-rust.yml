@@ -160,6 +160,12 @@ jobs:
       - name: Test (ACP launch-prefix platform contract)
         # Execute the non-Unix refusal branch; a cross-compile cannot test it.
         run: cargo test -p buzz-acp --target $env:TARGET --lib acp::launch::platform_tests
+      - name: Test (ACP stdout reader on Windows pipes)
+        # Agents keep writing after a prompt response. On Windows a full pipe
+        # blocks the whole Node adapter, stdin reads included, so stdout must
+        # be drained between turns. These tests drive Git Bash children over
+        # real Windows pipes; only a Windows runner exercises that transport.
+        run: cargo test -p buzz-acp --target $env:TARGET --lib acp::stdout_reader_tests -- --test-threads=1
       - name: Test (buzz-agent auth coordinator)
         # The auth coordinator single-flights on an OS advisory lock, which is
         # LockFileEx on Windows; this integration suite drives real second

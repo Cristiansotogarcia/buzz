@@ -8,11 +8,17 @@
 //! 4. [`AcpClient::session_prompt_with_idle_timeout`] — send prompt with idle/hard deadline, return stop reason
 //! 5. [`AcpClient::session_cancel`] / [`AcpClient::cancel_with_cleanup`] — cancel in-flight turn
 
+mod inbox;
 mod launch;
+#[cfg(test)]
+mod stdout_reader_tests;
 
-use futures_util::StreamExt;
-use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
+use std::sync::Arc;
+
+use tokio::process::{Child, ChildStdin};
+use tokio_util::codec::{FramedRead, LinesCodec};
+
+use self::inbox::{Inbox, Recv, TurnGuard};
 
 use crate::observer::{ObserverContext, ObserverHandle};
 use crate::usage::{
@@ -25,6 +31,13 @@ mod frame_writer;
 /// Maximum allowed size of a single NDJSON line from the agent's stdout.
 /// Lines exceeding this limit are rejected to prevent OOM from rogue agents.
 const MAX_LINE_SIZE: usize = 10_000_000; // 10 MB
+
+/// Bound on one stdin frame write (and on waiting for the stdin lock).
+const STDIN_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The agent's stdin, shared between the client and the inbox reply writer.
+/// `None` after an interrupted or failed frame closed it.
+type SharedStdin = Arc<tokio::sync::Mutex<Option<ChildStdin>>>;
 
 /// Maximum serialized, recursively redacted JSON detail appended to an agent
 /// error message.
@@ -227,12 +240,19 @@ fn build_initialize_params() -> serde_json::Value {
 pub struct AcpClient {
     /// The agent child process (kept alive to prevent zombie).
     child: Child,
-    /// Sole stdin writer; None after an interrupted/failed frame closes it.
-    stdin: Option<ChildStdin>,
-    /// Framed reader over the agent's stdout pipe (line-oriented, bounded).
-    /// Uses `LinesCodec::new_with_max_length` to enforce MAX_LINE_SIZE at the
-    /// read level — prevents OOM from rogue agents writing infinite non-newline bytes.
-    reader: FramedRead<ChildStdout, LinesCodec>,
+    /// Shared stdin writer; None inside after an interrupted/failed frame
+    /// closes it. Locked for the whole of every frame write.
+    stdin: SharedStdin,
+    /// Queue fed by the background stdout reader task, which reads the
+    /// pipe for the client's whole life so a full pipe never blocks the agent.
+    /// The reader uses `LinesCodec::new_with_max_length` to enforce
+    /// MAX_LINE_SIZE — prevents OOM from rogue agents writing infinite
+    /// non-newline bytes.
+    inbox: Arc<Inbox>,
+    /// Background task feeding `inbox` from the agent's stdout.
+    reader_task: tokio::task::JoinHandle<()>,
+    /// Background task writing the inbox's between-turn replies to stdin.
+    reply_task: tokio::task::JoinHandle<()>,
     /// Monotonically increasing JSON-RPC request id counter.
     /// Harness-generated IDs are always numeric.
     next_id: u64,
@@ -523,6 +543,10 @@ impl AcpClient {
     /// Call this when you need guaranteed cleanup — e.g., in `run_models`
     /// before process exit.
     pub async fn shutdown(&mut self) {
+        self.reader_task.abort();
+        self.reply_task.abort();
+        // Later reads see the agent as gone instead of waiting forever.
+        self.inbox.finish_eof();
         // Kill the entire process group when possible. The child was spawned
         // with process_group(0), so its PID == its PGID. Killing the group
         // ensures subprocesses (MCP servers, tool processes) are cleaned up
@@ -707,10 +731,21 @@ impl AcpClient {
             .take()
             .ok_or_else(|| AcpError::Protocol("failed to open agent stdout".into()))?;
 
+        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(Some(stdin)));
+        let (reply_tx, reply_rx) = tokio::sync::mpsc::unbounded_channel();
+        let inbox = Inbox::new(reply_tx);
+        let reader_task = tokio::spawn(inbox::run_stdout_reader(
+            FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_LINE_SIZE)),
+            Arc::clone(&inbox),
+        ));
+        let reply_task = tokio::spawn(inbox::run_reply_writer(reply_rx, Arc::clone(&stdin)));
+
         Ok(Self {
             child,
-            stdin: Some(stdin),
-            reader: FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_LINE_SIZE)),
+            stdin,
+            inbox,
+            reader_task,
+            reply_task,
             next_id: 0,
             pending_permission_id: None,
             permission_responded: false,
@@ -969,6 +1004,27 @@ impl AcpClient {
         self.goose_usage.begin_turn(session_id);
         self.standard_usage.begin_turn(session_id);
 
+        // Anything already queued predates this turn: show it in the pane but
+        // never count it toward the turn. The same step marks the turn active,
+        // so only lines pushed from here on belong to it.
+        let (leftovers, owed_replies) = self.inbox.begin_turn();
+        let mut turn_guard = TurnGuard::adopt(&self.inbox);
+        for line in &leftovers {
+            tracing::debug!(target: "acp::wire", "← (before turn) {}", line.trim());
+            if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                self.observe_with("acp_read", || msg);
+            }
+        }
+        drop(leftovers);
+        // Answer leftover agent requests before the prompt goes out, in order.
+        for reply in &owed_replies {
+            tracing::debug!(target: "acp::wire", "answering agent request left from before the turn");
+            if let Err(e) = self.write_ndjson(reply).await {
+                self.current_hard_deadline = None;
+                return Err(e);
+            }
+        }
+
         self.last_prompt_id = Some(self.next_id);
         let id = self.next_id;
         self.next_id += 1;
@@ -1006,13 +1062,16 @@ impl AcpClient {
             }
             Err(AcpError::IdleTimeout(_) | AcpError::HardTimeout { .. }) => {
                 // Leave last_prompt_id and current_hard_deadline set —
-                // caller will invoke cancel_with_cleanup.
+                // caller will invoke cancel_with_cleanup. The turn stays
+                // active until that cleanup ends it.
+                turn_guard.keep_active();
             }
             Err(_) => {
                 self.last_prompt_id = None;
                 self.current_hard_deadline = None;
             }
         }
+        drop(turn_guard);
         self.parse_prompt_response(session_id, &result?)
     }
 
@@ -1201,6 +1260,10 @@ impl AcpClient {
             AcpError::Protocol("cancel_with_cleanup called with no in-flight prompt".into())
         })?;
 
+        // The turn stays active until the drain below ends.
+        let mut turn_guard = TurnGuard::enter(&self.inbox);
+        turn_guard.end_with(false);
+
         // Step 1: respond to any pending permission request with "cancelled",
         // but only if we haven't already responded (guards against double-response race).
         if let Some(perm_id) = self.pending_permission_id.clone() {
@@ -1244,14 +1307,13 @@ impl AcpClient {
     /// Bounded by a 30-second write timeout. If the agent stops reading stdin
     /// (e.g., it's stuck or dead), the write would otherwise block forever.
     async fn write_ndjson(&mut self, value: &serde_json::Value) -> Result<(), AcpError> {
-        const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         let line = serde_json::to_string(value)?;
-        tokio::time::timeout(
-            WRITE_TIMEOUT,
-            frame_writer::write_frame(&mut self.stdin, line.as_bytes()),
-        )
+        tokio::time::timeout(STDIN_WRITE_TIMEOUT, async {
+            let mut slot = self.stdin.lock().await;
+            frame_writer::write_frame(&mut *slot, line.as_bytes()).await
+        })
         .await
-        .map_err(|_| AcpError::WriteTimeout(WRITE_TIMEOUT))?
+        .map_err(|_| AcpError::WriteTimeout(STDIN_WRITE_TIMEOUT))?
         .map_err(AcpError::Io)?;
         self.observe_with("acp_write", || value.clone());
         Ok(())
@@ -1320,15 +1382,15 @@ impl AcpClient {
             if remaining.is_zero() {
                 break;
             }
-            let read_result = tokio::time::timeout(remaining, self.reader.next()).await;
+            let read_result = tokio::time::timeout(remaining, self.inbox.recv()).await;
             match read_result {
                 // Timeout or stream ended — buffer is empty or agent exited.
-                Err(_) | Ok(None) => break,
-                Ok(Some(Ok(_))) => {
+                Err(_) | Ok(Recv::Eof) => break,
+                Ok(Recv::Line(_)) => {
                     // Consumed one buffered line; loop to drain more.
                     tracing::debug!(target: "acp::wire", "drained stale buffered line");
                 }
-                Ok(Some(Err(_))) => break,
+                Ok(Recv::LineTooLong | Recv::Io(_)) => break,
             }
         }
     }
@@ -1368,21 +1430,23 @@ impl AcpClient {
         &mut self,
         expected_id: u64,
     ) -> Result<serde_json::Value, AcpError> {
+        // Agent requests arriving while this loop runs are answered here.
+        let _turn_guard = TurnGuard::enter(&self.inbox);
         loop {
             // LinesCodec::new_with_max_length enforces MAX_LINE_SIZE at the
             // read level — the buffer never grows beyond the limit, preventing
             // OOM from rogue agents writing infinite non-newline bytes.
-            let line = match self.reader.next().await {
-                None => return Err(AcpError::AgentExited),
-                Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
+            let line = match self.inbox.recv().await {
+                Recv::Eof => return Err(AcpError::AgentExited),
+                Recv::LineTooLong => {
                     return Err(AcpError::Protocol(
                         "agent stdout line exceeded 10MB limit".into(),
                     ));
                 }
-                Some(Err(e)) => {
+                Recv::Io(e) => {
                     return Err(AcpError::Io(std::io::Error::other(e)));
                 }
-                Some(Ok(line)) => line,
+                Recv::Line(line) => line,
             };
 
             let trimmed = line.trim();
@@ -1498,8 +1562,12 @@ impl AcpClient {
     ) -> Result<serde_json::Value, AcpError> {
         use tokio::time::Instant;
 
+        // Agent requests arriving while this loop runs are answered here.
+        let _turn_guard = TurnGuard::enter(&self.inbox);
+        let inbox = Arc::clone(&self.inbox);
+
         // Take the per-turn steer receiver into a local so it can be
-        // borrowed independently of `self.reader` inside `select!`.
+        // borrowed independently of `self` inside `select!`.
         // Dropped at scope exit (return paths drain `pending_steer` first
         // so the ack_tx oneshot is never leaked silently).
         let mut steer_rx = self.steer_rx.take();
@@ -1561,7 +1629,7 @@ impl AcpClient {
             // read level — the buffer never grows beyond the limit.
             let read_result = tokio::select! {
                 biased;
-                read_result = self.reader.next() => Some(read_result),
+                read_result = inbox.recv() => Some(read_result),
                 // Steer arm: gated off whenever a steer write is already in
                 // flight so we don't stack two writes against the same
                 // process. The `async { steer_rx.as_mut()?.recv().await }`
@@ -1688,13 +1756,13 @@ impl AcpClient {
             };
 
             match read_result {
-                None => {
+                Recv::Eof => {
                     if let Some((_, _, ack_tx)) = pending_steer.take() {
                         let _ = ack_tx.send(crate::pool::SteerAck::PromptCompletedNeutral);
                     }
                     return Err(AcpError::AgentExited);
                 }
-                Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
+                Recv::LineTooLong => {
                     if let Some((_, _, ack_tx)) = pending_steer.take() {
                         let _ = ack_tx.send(crate::pool::SteerAck::PromptCompletedNeutral);
                     }
@@ -1702,13 +1770,13 @@ impl AcpClient {
                         "agent stdout line exceeded 10MB limit".into(),
                     ));
                 }
-                Some(Err(e)) => {
+                Recv::Io(e) => {
                     if let Some((_, _, ack_tx)) = pending_steer.take() {
                         let _ = ack_tx.send(crate::pool::SteerAck::PromptCompletedNeutral);
                     }
                     return Err(AcpError::Io(std::io::Error::other(e)));
                 }
-                Some(Ok(line)) => {
+                Recv::Line(line) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -2504,6 +2572,8 @@ pub fn model_in_catalog(
 
 impl Drop for AcpClient {
     fn drop(&mut self) {
+        self.reader_task.abort();
+        self.reply_task.abort();
         // Best-effort SIGKILL + reap. We cannot `await` in Drop (sync context).
         // Kill the process group when possible so subprocesses don't leak.
         // Callers SHOULD still call `shutdown().await` for guaranteed reaping.
@@ -3332,7 +3402,7 @@ mod tests {
     /// test's clock starts only after the child is actually executing.
     async fn spawn_script(script: &str) -> AcpClient {
         const READY: &str = "buzz-acp-test-script-ready";
-        let mut client = AcpClient::spawn(
+        let client = AcpClient::spawn(
             "bash",
             &["-c".into(), format!("echo {READY}; {script}")],
             &[],
@@ -3340,11 +3410,11 @@ mod tests {
         )
         .await
         .expect("failed to spawn test script");
-        let ready = tokio::time::timeout(std::time::Duration::from_secs(10), client.reader.next())
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(10), client.inbox.recv())
             .await
             .expect("test script should start within 10s");
         assert!(
-            matches!(&ready, Some(Ok(line)) if line == READY),
+            matches!(&ready, Recv::Line(line) if line == READY),
             "expected ready line, got {ready:?}"
         );
         client
@@ -3405,12 +3475,10 @@ mod tests {
         )
         .await
         .expect("spawn env probe script");
-        let observed = client
-            .reader
-            .next()
-            .await
-            .unwrap_or_else(|| panic!("child produced no output for {var}"))
-            .expect("child stdout was not readable");
+        let observed = match client.inbox.recv().await {
+            Recv::Line(line) => line,
+            other => panic!("child produced no output for {var}: {other:?}"),
+        };
         client.shutdown().await;
         std::fs::remove_dir_all(&dir).expect("remove env probe dir");
         observed
@@ -3524,7 +3592,7 @@ mod tests {
 
         let mut client =
             spawn_script(r#"while IFS= read -r line; do printf '%s\n' "$line"; done"#).await;
-        let mut stdin = client.stdin.take().expect("test stdin");
+        let mut stdin = client.stdin.lock().await.take().expect("test stdin");
         // Raw wire payload copies must be lazy when observation is disabled.
         client.observe_with("acp_read", || panic!("disabled observer copied payload"));
         let observer = ObserverHandle::in_process();
