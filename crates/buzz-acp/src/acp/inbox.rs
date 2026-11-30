@@ -305,6 +305,43 @@ impl Inbox {
         std::mem::replace(&mut self.lock().turn_active, active)
     }
 
+    /// End a turn: clear `turn_active` and answer every agent request still
+    /// queued. A request that arrives right after the prompt response is
+    /// queued (the turn was still active) but the read loop has already
+    /// returned, so without this it would wait for the next prompt, which in
+    /// an idle session may be hours away. No prompt is in flight here, so the
+    /// reply writer cannot race one. Other queued lines stay for the next
+    /// `begin_turn`.
+    pub(super) fn end_turn(&self) {
+        let replies = {
+            let mut st = self.lock();
+            st.turn_active = false;
+            let mut replies = Vec::new();
+            let old = std::mem::take(&mut st.queue);
+            for q in old {
+                if q.kind == Kind::Request {
+                    if let Some(msg) = q
+                        .text
+                        .as_deref()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim()).ok())
+                    {
+                        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                        replies.push(auto_reply(&msg["id"], method));
+                        st.queued_bytes -= q.bytes;
+                        continue;
+                    }
+                }
+                st.queue.push_back(q);
+            }
+            st.reset_overflow_if_drained();
+            replies
+        };
+        for reply in replies {
+            tracing::debug!(target: "acp::wire", "answering agent request left at turn end");
+            let _ = self.reply_tx.send(reply);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn set_byte_cap(&self, cap: usize) {
         self.lock().byte_cap = cap;
@@ -360,7 +397,11 @@ impl TurnGuard {
 impl Drop for TurnGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.inbox.set_turn_active(self.end);
+            if self.end {
+                self.inbox.set_turn_active(true);
+            } else {
+                self.inbox.end_turn();
+            }
         }
     }
 }
