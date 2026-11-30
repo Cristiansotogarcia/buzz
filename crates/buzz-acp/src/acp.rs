@@ -9,6 +9,8 @@
 //! 5. [`AcpClient::session_cancel`] / [`AcpClient::cancel_with_cleanup`] — cancel in-flight turn
 
 mod launch;
+#[cfg(test)]
+mod stdout_reader_tests;
 
 use futures_util::StreamExt;
 use tokio::process::{Child, ChildStdin, ChildStdout};
