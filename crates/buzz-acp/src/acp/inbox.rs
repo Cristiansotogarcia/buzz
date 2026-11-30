@@ -272,10 +272,12 @@ impl Inbox {
 
     /// Start a prompt turn. Takes every item already queued (leftovers from
     /// before this turn) and marks the turn active under the same lock, so
-    /// only items pushed afterwards belong to the turn. Leftover agent
-    /// requests are answered like between-turn requests. Returns the
-    /// leftover lines for observation only.
-    pub(super) fn begin_turn(&self) -> Vec<String> {
+    /// only items pushed afterwards belong to the turn. Returns the leftover
+    /// lines (for observation only) and the replies owed to leftover agent
+    /// requests. The caller writes those replies itself, before the prompt:
+    /// handing them to the reply writer task would race the prompt write, and
+    /// an agent that waits on its reply would read the prompt in its place.
+    pub(super) fn begin_turn(&self) -> (Vec<String>, Vec<serde_json::Value>) {
         let leftovers = {
             let mut st = self.lock();
             st.turn_active = true;
@@ -284,17 +286,18 @@ impl Inbox {
             std::mem::take(&mut st.queue)
         };
         let mut lines = Vec::with_capacity(leftovers.len());
+        let mut replies = Vec::new();
         for q in leftovers {
             let Some(text) = q.text else { continue };
             if q.kind == Kind::Request {
                 if let Ok(msg) = serde_json::from_str::<serde_json::Value>(text.trim()) {
                     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
-                    let _ = self.reply_tx.send(auto_reply(&msg["id"], method));
+                    replies.push(auto_reply(&msg["id"], method));
                 }
             }
             lines.push(text);
         }
-        lines
+        (lines, replies)
     }
 
     /// Set `turn_active`, returning the previous value.

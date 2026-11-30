@@ -1007,7 +1007,7 @@ impl AcpClient {
         // Anything already queued predates this turn: show it in the pane but
         // never count it toward the turn. The same step marks the turn active,
         // so only lines pushed from here on belong to it.
-        let leftovers = self.inbox.begin_turn();
+        let (leftovers, owed_replies) = self.inbox.begin_turn();
         let mut turn_guard = TurnGuard::adopt(&self.inbox);
         for line in &leftovers {
             tracing::debug!(target: "acp::wire", "← (before turn) {}", line.trim());
@@ -1016,6 +1016,14 @@ impl AcpClient {
             }
         }
         drop(leftovers);
+        // Answer leftover agent requests before the prompt goes out, in order.
+        for reply in &owed_replies {
+            tracing::debug!(target: "acp::wire", "answering agent request left from before the turn");
+            if let Err(e) = self.write_ndjson(reply).await {
+                self.current_hard_deadline = None;
+                return Err(e);
+            }
+        }
 
         self.last_prompt_id = Some(self.next_id);
         let id = self.next_id;

@@ -267,10 +267,34 @@ mod inbox_unit {
         let inbox = Inbox::new(tx);
         inbox.push_line(note(1));
         inbox.push_line(r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"cancelled"}}"#.into());
-        let leftovers = inbox.begin_turn();
+        let (leftovers, replies) = inbox.begin_turn();
         assert_eq!(leftovers.len(), 2);
+        assert!(replies.is_empty(), "no leftover request, no reply owed");
         inbox.push_line(r#"{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}"#.into());
         assert!(matches!(inbox.recv().await, Recv::Line(l) if l.contains("end_turn")));
+    }
+
+    /// Gate: a request left over from the previous turn is answered by the
+    /// caller before the prompt, never through the reply writer task, which
+    /// would race the prompt write.
+    #[tokio::test]
+    async fn leftover_request_reply_is_returned_not_sent() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let inbox = Inbox::new(tx);
+        inbox.set_turn_active(true);
+        inbox.push_line(
+            r#"{"jsonrpc":"2.0","id":"agent-1","method":"x/unknown","params":{}}"#.into(),
+        );
+        inbox.set_turn_active(false);
+        let (leftovers, replies) = inbox.begin_turn();
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], "agent-1");
+        assert_eq!(replies[0]["error"]["code"], -32601);
+        assert!(
+            rx.try_recv().is_err(),
+            "leftover reply must not go to the writer task"
+        );
     }
 
     /// Gate: end of stream is sticky, so every later read sees it.
