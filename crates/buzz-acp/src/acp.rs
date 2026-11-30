@@ -469,6 +469,19 @@ const STEER_OUTCOME_INJECTED: &str = "injected";
 /// this must not renew the hard deadline.
 const STEER_OUTCOME_STARTED_NEW_TURN: &str = "startedNewTurn";
 
+/// `outcome` value meaning no turn was running and, because Buzz sent the
+/// [`STEER_IDLE_BEHAVIOR_PROMPT_REQUIRED`] opt-in, the adapter started
+/// nothing: the message stays with Buzz, which must dispatch it as a normal
+/// `session/prompt` so the turn is one Buzz owns and can show as live.
+/// claude-agent-acp 0.64.0 `dist/acp-agent.js:956-960`.
+const STEER_OUTCOME_PROMPT_REQUIRED: &str = "promptRequired";
+
+/// Value of `_meta.steering.idleBehavior` on every [`ACP_STEER_METHOD`]
+/// request. Opts out of the adapter's legacy idle path, which starts a
+/// detached turn (`startedNewTurn`) Buzz never sees start, so the agent looks
+/// idle while it answers. Adapters that do not know the key ignore `_meta`.
+const STEER_IDLE_BEHAVIOR_PROMPT_REQUIRED: &str = "promptRequired";
+
 /// Which wire method carried an in-flight steer request, recorded so the
 /// response arm decodes the shape that method actually returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1773,9 +1786,27 @@ impl AcpClient {
                                                 .filter(|o| {
                                                     *o == STEER_OUTCOME_INJECTED
                                                         || *o == STEER_OUTCOME_STARTED_NEW_TURN
+                                                        || *o == STEER_OUTCOME_PROMPT_REQUIRED
                                                 }),
                                         };
                                         match outcome {
+                                            Some(STEER_OUTCOME_PROMPT_REQUIRED) => {
+                                                // No turn was running and the
+                                                // adapter honoured our
+                                                // `idleBehavior` opt-in: it
+                                                // started nothing and left the
+                                                // message with us. Not a
+                                                // delivery — the main loop
+                                                // releases the withheld event
+                                                // so it dispatches as one
+                                                // ordinary, observable turn.
+                                                tracing::info!(
+                                                    "steer answered {STEER_OUTCOME_PROMPT_REQUIRED}: \
+                                                     no running turn — releasing withheld event \
+                                                     for normal dispatch"
+                                                );
+                                                crate::pool::SteerAck::PromptRequired
+                                            }
                                             Some(STEER_OUTCOME_STARTED_NEW_TURN) => {
                                                 // Delivered, but into a NEW
                                                 // turn: the one this read loop
@@ -1785,12 +1816,17 @@ impl AcpClient {
                                                 // the clock on a settled turn,
                                                 // so leave it alone and let the
                                                 // prompt response land on its
-                                                // original budget.
-                                                tracing::info!(
+                                                // original budget. Only
+                                                // reachable on adapters that
+                                                // ignore the `promptRequired`
+                                                // opt-in.
+                                                tracing::warn!(
                                                     "steer accepted as {STEER_OUTCOME_STARTED_NEW_TURN}: \
-                                                     awaited turn had ended — hard deadline not renewed"
+                                                     awaited turn had ended — the adapter started a \
+                                                     detached turn Buzz does not observe; hard \
+                                                     deadline not renewed"
                                                 );
-                                                crate::pool::SteerAck::Success {
+                                                crate::pool::SteerAck::StartedDetachedTurn {
                                                     session_id: session_id.to_owned(),
                                                 }
                                             }
@@ -2243,16 +2279,23 @@ fn build_goose_steer_params(
 ///
 /// Wire shape:
 /// ```json
-/// { "sessionId": "...", "prompt": [{"type":"text","text":"..."}, ...] }
+/// { "sessionId": "...", "prompt": [{"type":"text","text":"..."}, ...],
+///   "_meta": { "steering": { "idleBehavior": "promptRequired" } } }
 /// ```
 ///
 /// Deliberately carries **no** `expectedRunId`: the cross-adapter method
 /// steers whatever turn is currently running and neither claude-agent-acp nor
 /// codex-acp emits a run id to target.
+///
+/// The `_meta` opt-in makes an idle session answer `promptRequired` instead of
+/// starting a detached turn; see [`STEER_IDLE_BEHAVIOR_PROMPT_REQUIRED`].
 fn build_acp_steer_params(session_id: &str, prompt_blocks: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "sessionId": session_id,
         "prompt": steer_prompt_blocks(prompt_blocks),
+        "_meta": {
+            "steering": { "idleBehavior": STEER_IDLE_BEHAVIOR_PROMPT_REQUIRED }
+        },
     })
 }
 
@@ -4675,7 +4718,7 @@ sleep 1"#,
 
     /// Test 6: **red/green for the no-renewal rule.** `startedNewTurn` means
     /// the turn Buzz was steering had already ended and the adapter began a
-    /// fresh, detached one. It acks `Success` (the message WAS delivered, so
+    /// fresh, detached one. It acks `StartedDetachedTurn` (the message WAS delivered, so
     /// the event must not be redelivered) but must NOT renew the hard
     /// deadline — that clock belongs to a turn which is already settled.
     ///
@@ -4721,12 +4764,104 @@ sleep 1"#,
             "startedNewTurn must NOT renew the hard deadline, so the original \
              one must still fire; got {result:?}"
         );
-        // Delivery still succeeded, so the withheld event must be dropped
-        // rather than released — hence Success, not an Err.
+        // Delivery still succeeded (into a detached adapter turn), so the
+        // withheld event must be dropped rather than released — but as its
+        // own variant, so the main loop can tell Buzz does not own that turn.
         let ack = ack_rx.await.expect("ack must be received");
         assert!(
-            matches!(ack, crate::pool::SteerAck::Success { .. }),
-            "startedNewTurn is a delivery success, got {ack:?}"
+            matches!(ack, crate::pool::SteerAck::StartedDetachedTurn { ref session_id } if session_id == "sess-test"),
+            "startedNewTurn must ack StartedDetachedTurn, got {ack:?}"
+        );
+    }
+
+    /// The steer request opts out of the adapter's detached-turn idle path:
+    /// `_meta.steering.idleBehavior` must be `promptRequired` on the wire
+    /// (claude-agent-acp 0.64.0 `dist/acp-agent.js:956`).
+    #[tokio::test]
+    async fn acp_steer_request_carries_prompt_required_idle_behavior_meta() {
+        let capture = capture_path("acp_meta");
+        let mut client = spawn_steer_capture_script(
+            &capture,
+            r#"{"jsonrpc":"2.0","id":0,"result":{"outcome":"injected"}}"#,
+        )
+        .await;
+        set_steering_supported(&mut client);
+
+        let (written, _ack) = run_one_steer(&mut client, &capture).await;
+
+        let written = written.expect("steer request must have been written");
+        let msg: serde_json::Value =
+            serde_json::from_str(&written).expect("written line must be valid JSON");
+        assert_eq!(
+            msg["params"]["_meta"]["steering"]["idleBehavior"].as_str(),
+            Some("promptRequired"),
+            "_session/steering must opt into promptRequired; wrote: {written}"
+        );
+    }
+
+    /// The goose transport is a different method with its own params; the
+    /// `_session/steering` opt-in must not leak into it.
+    #[tokio::test]
+    async fn goose_steer_request_carries_no_steering_meta() {
+        let capture = capture_path("goose_meta");
+        let mut client =
+            spawn_steer_capture_script(&capture, r#"{"jsonrpc":"2.0","id":0,"result":{}}"#).await;
+        let update = session_info_update_msg(Some(serde_json::json!("run-9")));
+        let _ = client.handle_session_update(&update);
+
+        let (written, _ack) = run_one_steer(&mut client, &capture).await;
+
+        let written = written.expect("steer request must have been written");
+        let msg: serde_json::Value =
+            serde_json::from_str(&written).expect("written line must be valid JSON");
+        assert_eq!(msg["method"].as_str(), Some(GOOSE_STEER_METHOD));
+        assert!(
+            msg["params"].get("_meta").is_none(),
+            "goose steer must not carry the _session/steering opt-in; wrote: {written}"
+        );
+    }
+
+    /// `promptRequired`: the adapter honoured the opt-in and started nothing,
+    /// so the message is still Buzz's. Must ack `PromptRequired` (release for
+    /// one normal dispatch), never `Success` (which would drop the event and
+    /// lose the message) and never `OutcomeRejected` (which would fire
+    /// cancel+merge at a turn that has already ended). Must not renew the
+    /// hard deadline either: same timeline as test 6.
+    #[tokio::test]
+    async fn acp_steer_prompt_required_acks_prompt_required_without_renewing() {
+        let script = "sleep 0.5;              echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"outcome\":\"promptRequired\",\"reason\":\"noRunningTurn\"}}';              sleep 1;              echo '{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"done\":true}}'";
+        let mut client = spawn_script(script).await;
+        set_steering_supported(&mut client);
+
+        let (steer_tx, steer_rx) = tokio::sync::mpsc::channel::<crate::pool::SteerRequest>(1);
+        client.install_steer_rx(steer_rx);
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<crate::pool::SteerAck>();
+        let send_task = tokio::spawn(async move {
+            steer_tx
+                .send(crate::pool::SteerRequest {
+                    prompt_blocks: vec!["steer body".into()],
+                    ack_tx,
+                })
+                .await
+                .expect("steer_tx send should succeed");
+        });
+
+        let idle = std::time::Duration::from_secs(10);
+        let max_dur = std::time::Duration::from_secs(3);
+        let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let result = client
+            .read_until_response_with_idle_timeout("sess-test", 999, idle, hard_deadline, max_dur)
+            .await;
+        send_task.await.expect("send_task should complete");
+
+        assert!(
+            matches!(result, Err(AcpError::HardTimeout { .. })),
+            "promptRequired must NOT renew the hard deadline; got {result:?}"
+        );
+        let ack = ack_rx.await.expect("ack must be received");
+        assert!(
+            matches!(ack, crate::pool::SteerAck::PromptRequired),
+            "promptRequired must ack PromptRequired, got {ack:?}"
         );
     }
 

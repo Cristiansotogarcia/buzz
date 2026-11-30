@@ -683,6 +683,23 @@ pub enum SteerAck {
     /// The main loop must drop the withheld event (`remove_event`) — it
     /// has been delivered via the non-cancelling path.
     Success { session_id: String },
+    /// `_session/steering` answered `startedNewTurn`: the turn Buzz was
+    /// steering had already finished, so the adapter started a DETACHED turn
+    /// of its own carrying the message. The message was delivered, so the
+    /// main loop drops the withheld event exactly like [`Self::Success`] —
+    /// re-dispatching it would deliver the same ask twice. Kept as its own
+    /// variant because Buzz does not own that detached turn: no
+    /// `turn_started` / liveness frames are emitted for it, so the agent can
+    /// look idle while it works. Buzz opts out of this path by sending
+    /// `_meta.steering.idleBehavior = "promptRequired"`; it still occurs on
+    /// adapters that ignore the opt-in (codex-acp, older claude-agent-acp).
+    StartedDetachedTurn { session_id: String },
+    /// `_session/steering` answered `promptRequired`: no turn was running, so
+    /// the adapter declined to start one and left the message with the host.
+    /// Nothing was delivered. The main loop releases the withheld event for
+    /// normal dispatch (one ordinary turn, with typing and live activity) and
+    /// does NOT fire the cancel+merge fallback — there is no turn to cancel.
+    PromptRequired,
     /// The steer was attempted but failed. Delivery state for the
     /// underlying message is unknown after prompt completion; the main
     /// loop must release the withheld event and fall back to the

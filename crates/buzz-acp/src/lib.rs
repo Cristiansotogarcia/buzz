@@ -2368,6 +2368,45 @@ struct SteerAckEvent {
     ack: std::result::Result<pool::SteerAck, tokio::sync::oneshot::error::RecvError>,
 }
 
+/// Map a resolved steer ack to `(release_withheld, drop_withheld,
+/// signal_fallback)` for the steered event. Pure so every outcome's queue
+/// effect is unit-tested; see the locked-semantics comment at the call site.
+///
+/// Invariant: `release_withheld` and `drop_withheld` are never both true, so
+/// one event id is either delivered (dropped) or dispatched once (released).
+fn steer_ack_disposition(
+    ack: &std::result::Result<pool::SteerAck, tokio::sync::oneshot::error::RecvError>,
+) -> (bool, bool, bool) {
+    match ack {
+        Ok(pool::SteerAck::Success { .. }) => (false, true, false),
+        // Delivered into a detached adapter turn: drop like
+        // Success, never re-dispatch (that would deliver the
+        // same ask twice).
+        Ok(pool::SteerAck::StartedDetachedTurn { .. }) => (false, true, false),
+        // Adapter left the message with us (no running turn):
+        // release for one normal dispatch, no cancel+merge.
+        Ok(pool::SteerAck::PromptRequired) => (true, false, false),
+        // -32601 = method_not_found: agent does not implement the
+        // steer extension. Fire cancel+merge so the message still
+        // reaches the agent.
+        Ok(pool::SteerAck::Err(pool::SteerError::AgentError { code, .. })) if *code == -32601 => {
+            (true, false, true)
+        }
+        // AgentError: write landed, agent rejected it at the
+        // application level (e.g. wrong run id). Release for
+        // normal dispatch; no fallback signal (the turn is still
+        // running or just ended — either way there is nothing to
+        // cancel).
+        Ok(pool::SteerAck::Err(pool::SteerError::AgentError { .. })) => (true, false, false),
+        // Transport / ExpectedRunIdMissing / OutcomeRejected: the
+        // steer did not land. Release and fire the cancel+merge
+        // fallback so the message still reaches the agent.
+        Ok(pool::SteerAck::Err(_)) => (true, false, true),
+        Ok(pool::SteerAck::PromptCompletedNeutral) => (true, false, false),
+        Err(_recv_err) => (true, false, false),
+    }
+}
+
 /// RAII guard that ensures a `RespawnResult` is sent even if the task panics.
 /// Without this, a panicked respawn task would leave `respawn_in_flight = true`
 /// permanently, silently losing the slot forever.
@@ -2466,6 +2505,120 @@ fn idle_pool_sleep_due(
         && !prompt_tasks_in_flight
         && !wake_or_respawn_in_flight
         && inactivity_expired(last_activity, now, bound, turn_in_flight)
+}
+
+#[cfg(test)]
+mod steer_ack_disposition_tests {
+    use super::*;
+    use crate::pool::{SteerAck, SteerError};
+
+    /// (release_withheld, drop_withheld, signal_fallback) per outcome.
+    fn d(ack: SteerAck) -> (bool, bool, bool) {
+        steer_ack_disposition(&Ok(ack))
+    }
+
+    const RELEASE_NO_FALLBACK: (bool, bool, bool) = (true, false, false);
+    const DROP: (bool, bool, bool) = (false, true, false);
+    const RELEASE_AND_FALLBACK: (bool, bool, bool) = (true, false, true);
+
+    #[test]
+    fn injected_drops_the_delivered_event() {
+        assert_eq!(
+            d(SteerAck::Success {
+                session_id: "s".into()
+            }),
+            DROP
+        );
+    }
+
+    #[test]
+    fn started_detached_turn_drops_and_never_redispatches() {
+        // Delivered into the adapter's own turn: releasing it would give
+        // the agent the same ask twice.
+        assert_eq!(
+            d(SteerAck::StartedDetachedTurn {
+                session_id: "s".into()
+            }),
+            DROP
+        );
+    }
+
+    #[test]
+    fn prompt_required_releases_for_one_dispatch_without_cancel() {
+        // Nothing was delivered and no turn is running: hand the event back
+        // for one ordinary (observable) turn, and never fire cancel+merge at
+        // a turn that has already ended.
+        assert_eq!(d(SteerAck::PromptRequired), RELEASE_NO_FALLBACK);
+    }
+
+    #[test]
+    fn failed_and_absent_outcomes_release_and_fall_back() {
+        for outcome in ["failed", "<absent>"] {
+            assert_eq!(
+                d(SteerAck::Err(SteerError::OutcomeRejected {
+                    outcome: outcome.into()
+                })),
+                RELEASE_AND_FALLBACK,
+                "outcome {outcome}"
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_arms_keep_their_triples() {
+        assert_eq!(
+            d(SteerAck::Err(SteerError::AgentError {
+                code: -32601,
+                message: String::new()
+            })),
+            RELEASE_AND_FALLBACK
+        );
+        assert_eq!(
+            d(SteerAck::Err(SteerError::AgentError {
+                code: -32000,
+                message: String::new()
+            })),
+            RELEASE_NO_FALLBACK
+        );
+        assert_eq!(
+            d(SteerAck::Err(SteerError::ExpectedRunIdMissing)),
+            RELEASE_AND_FALLBACK
+        );
+        assert_eq!(d(SteerAck::PromptCompletedNeutral), RELEASE_NO_FALLBACK);
+    }
+
+    #[test]
+    fn no_outcome_both_releases_and_drops() {
+        // One event id is either delivered (dropped) or dispatched once
+        // (released) — never both, which would double-deliver.
+        let all = [
+            SteerAck::Success {
+                session_id: "s".into(),
+            },
+            SteerAck::StartedDetachedTurn {
+                session_id: "s".into(),
+            },
+            SteerAck::PromptRequired,
+            SteerAck::PromptCompletedNeutral,
+            SteerAck::Err(SteerError::ExpectedRunIdMissing),
+            SteerAck::Err(SteerError::Transport("x".into())),
+            SteerAck::Err(SteerError::OutcomeRejected {
+                outcome: "failed".into(),
+            }),
+            SteerAck::Err(SteerError::AgentError {
+                code: -32601,
+                message: String::new(),
+            }),
+            SteerAck::Err(SteerError::AgentError {
+                code: 1,
+                message: String::new(),
+            }),
+        ];
+        for ack in all {
+            let (release, drop, _) = d(ack);
+            assert!(release ^ drop, "exactly one of release/drop must hold");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4101,11 +4254,24 @@ async fn run_harness(
                 //     path. Drop the withheld event so normal dispatch
                 //     never redelivers it.
                 //
-                //     Also covers `_session/steering`'s `startedNewTurn`
-                //     outcome: the message was delivered, but into a fresh
-                //     turn because the one being steered had already
-                //     finished. Delivery is what this arm keys on, so the
-                //     event is still dropped. The read loop deliberately
+                //   StartedDetachedTurn
+                //     `_session/steering`'s `startedNewTurn` outcome: the
+                //     message was delivered, but into a fresh DETACHED turn
+                //     because the one being steered had already finished.
+                //     Delivery is what this arm keys on, so the event is
+                //     still dropped (same triple as Success). Buzz does not
+                //     own that turn and emits no turn frames for it, which
+                //     is why the agent looked idle. Buzz now opts out with
+                //     `_meta.steering.idleBehavior = "promptRequired"`, so
+                //     this only remains on adapters ignoring the opt-in.
+                //
+                //   PromptRequired
+                //     The adapter honoured the opt-in: no turn was running,
+                //     nothing started, the message is still ours. Release
+                //     for normal dispatch, no fallback — same triple as
+                //     PromptCompletedNeutral.
+                //
+                //   (Success / StartedDetachedTurn continued) The read loop deliberately
                 //     does NOT renew its hard deadline in that case (the
                 //     awaited turn is settled), while
                 //     `extend_in_flight_deadline` below still applies —
@@ -4167,31 +4333,8 @@ async fn run_harness(
                 //     pending_steer on every return path. If it does,
                 //     treat as PromptCompletedNeutral to avoid leaking
                 //     the withheld event in `withheld_native_steer`.
-                let (release_withheld, drop_withheld, signal_fallback) = match &ack {
-                    Ok(pool::SteerAck::Success { .. }) => (false, true, false),
-                    // -32601 = method_not_found: agent does not implement the
-                    // steer extension. Fire cancel+merge so the message still
-                    // reaches the agent.
-                    Ok(pool::SteerAck::Err(pool::SteerError::AgentError { code, .. }))
-                        if *code == -32601 =>
-                    {
-                        (true, false, true)
-                    }
-                    // AgentError: write landed, agent rejected it at the
-                    // application level (e.g. wrong run id). Release for
-                    // normal dispatch; no fallback signal (the turn is still
-                    // running or just ended — either way there is nothing to
-                    // cancel).
-                    Ok(pool::SteerAck::Err(pool::SteerError::AgentError { .. })) => {
-                        (true, false, false)
-                    }
-                    // Transport / ExpectedRunIdMissing / OutcomeRejected: the
-                    // steer did not land. Release and fire the cancel+merge
-                    // fallback so the message still reaches the agent.
-                    Ok(pool::SteerAck::Err(_)) => (true, false, true),
-                    Ok(pool::SteerAck::PromptCompletedNeutral) => (true, false, false),
-                    Err(_recv_err) => (true, false, false),
-                };
+                let (release_withheld, drop_withheld, signal_fallback) =
+                    steer_ack_disposition(&ack);
                 tracing::info!(
                     channel = %channel_id,
                     event_id = %event_id,
@@ -4201,7 +4344,11 @@ async fn run_harness(
                     signal_fallback,
                     "non-cancelling steer ack received"
                 );
-                if let Ok(pool::SteerAck::Success { session_id }) = &ack {
+                if let Ok(
+                    pool::SteerAck::Success { session_id }
+                    | pool::SteerAck::StartedDetachedTurn { session_id },
+                ) = &ack
+                {
                     queue.extend_in_flight_deadline(&scope, config.max_turn_duration_secs);
                     if !pool.record_successful_steer(&scope, event_id.clone(), session_id.clone()) {
                         tracing::warn!(
